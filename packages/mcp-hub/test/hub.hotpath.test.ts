@@ -20,7 +20,7 @@ import {
 import { startFakeBridge, type FakeBridgeHandle } from './fixtures/fakeBridge';
 
 const HOST_APP = 'cursor';
-const HUB_VERSION = '0.3.3';
+const HUB_VERSION = '0.3.4';
 /** Generous ceiling for "did not wait on a bridge probe" (probe timeout is 2s). */
 const HOT_PATH_BUDGET_MS = 1200;
 

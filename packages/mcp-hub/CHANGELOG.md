@@ -4,6 +4,16 @@ All notable changes to `@at-series/mcp-hub`.
 This package is consumed by AT Terminal, AT JumpServer, AT Grafana, and AT Nacos —
 every entry below is written for those plugin authors.
 
+## 0.3.4
+
+### Fixed
+
+- **Hub stdio process now exits when the IDE client disconnects.** stdin
+  `end`/`close`/`EPIPE` and stdout/stderr `EPIPE` trigger a single shutdown
+  plus `process.exit(0)`. `uncaughtException` no longer writes stderr on a
+  dead PIPE (that loop was leaving PPID=1 orphans at ~350 MB and ~90% CPU).
+  Transient non-stdio exceptions are still logged and non-fatal.
+
 ## 0.3.3
 
 ### Changed

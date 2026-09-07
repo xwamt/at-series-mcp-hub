@@ -7,7 +7,11 @@ import {
 import { MCP_SERVER_DISPLAY_NAME } from '../protocol/index';
 import { toMcpToolDescriptors } from './annotations';
 import { resolveHostAppFromEnv } from './hostApp';
-import { createHubRuntime } from './server';
+import {
+  installHubProcessLifecycle,
+  isDeadStdioError
+} from './lifecycle';
+import { createHubRuntime, type HubRuntime } from './server';
 
 declare const __HUB_VERSION__: string;
 
@@ -19,8 +23,17 @@ async function main(): Promise<void> {
       : '0.0.0-dev';
 
   let mcpServer: McpServer | undefined;
+  let runtime: HubRuntime | undefined;
 
-  const runtime = await createHubRuntime({
+  installHubProcessLifecycle({
+    process,
+    onShutdown: async () => {
+      await runtime?.close();
+      await mcpServer?.close();
+    }
+  });
+
+  runtime = await createHubRuntime({
     hostApp,
     hubVersion,
     onToolsListChanged: () => {
@@ -46,7 +59,7 @@ async function main(): Promise<void> {
   });
 
   mcpServer.server.setRequestHandler(ListToolsRequestSchema, async () => {
-    return { tools: toMcpToolDescriptors(await runtime.listToolsForMcp()) };
+    return { tools: toMcpToolDescriptors(await runtime!.listToolsForMcp()) };
   });
 
   mcpServer.server.setRequestHandler(CallToolRequestSchema, async (request) => {
@@ -55,41 +68,21 @@ async function main(): Promise<void> {
       request.params.arguments && typeof request.params.arguments === 'object'
         ? (request.params.arguments as Record<string, unknown>)
         : {};
-    return runtime.callTool(name, args);
+    return runtime!.callTool(name, args);
   });
 
   const transport = new StdioServerTransport();
   await mcpServer.connect(transport);
-
-  const shutdown = async (): Promise<void> => {
-    await runtime.close();
-    await mcpServer?.close();
-  };
-
-  process.on('SIGINT', () => {
-    void shutdown().finally(() => process.exit(0));
-  });
-  process.on('SIGTERM', () => {
-    void shutdown().finally(() => process.exit(0));
-  });
 }
 
-// Deliberately non-fatal: the Hub is a long-lived IDE child process, so one
-// transient error must not make every AT Series tool disappear from the IDE.
-// Genuinely fatal startup failures are still handled by main().catch below.
-process.on('unhandledRejection', (reason) => {
-  process.stderr.write(
-    `[at-series-hub] error: unhandled rejection: ${String(reason)}\n`
-  );
-});
-
-process.on('uncaughtException', (err) => {
-  process.stderr.write(
-    `[at-series-hub] error: uncaught exception: ${err.message}\n`
-  );
-});
-
 main().catch((err) => {
-  console.error(err);
-  process.exit(1);
+  if (!isDeadStdioError(err)) {
+    try {
+      console.error(err);
+    } catch {
+      // stdout/stderr already gone
+    }
+    process.exit(1);
+  }
+  process.exit(0);
 });
