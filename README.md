@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| npm 包 | [`@at-series/mcp-hub`](https://www.npmjs.com/package/@at-series/mcp-hub) **`0.3.4`**（`packages/mcp-hub`） |
+| npm 包 | [`@at-series/mcp-hub`](https://www.npmjs.com/package/@at-series/mcp-hub) **`0.4.0`**（`packages/mcp-hub`） |
 | Bridge 规范 | [`docs/protocol/v1.md`](docs/protocol/v1.md)（对接真源，`protocolVersion: 1`） |
 | Hub 暴露规范 | [`docs/protocol/v2.md`](docs/protocol/v2.md)（渐进发现 / select / auto-clear） |
 | 系列 Skill | [`skills/super-ops`](skills/super-ops/SKILL.md)（**SuperOps**：discover → select → call + 运维规范） |
@@ -52,7 +52,7 @@ IDE MCP Client (Cursor / Kiro / Continue / …)
 
 目录变大时，Hub 默认不再把全部业务工具 schema 塞进每轮上下文：
 
-1. `at_list_providers` → `at_search_tools` / `at_get_tool`
+1. `at_list_providers` / `at_list_targets`（跨插件发现已连接/已配置目标） → `at_search_tools`（支持多词 AND 匹配与相关性排序）/ `at_get_tool`
 2. `at_select_tools`（按 `pluginId` 或工具名；`replace` / `add`）
 3. 收到 `tools/list_changed` 后刷新 list，再以一等工具名 `tools/call`
 4. 任务结束调用 `at_clear_tool_selection`（另有空闲 TTL / 可选 call budget 自动 clear）
@@ -73,9 +73,9 @@ Agent 用法见 **SuperOps** skill：[`skills/super-ops`](skills/super-ops/SKILL
 | 模块 | 职责 |
 |------|------|
 | **protocol** | Bridge v1 / Hub v2 常量与类型；risk / autoApprove |
-| **registry** | 读/校验 `bridges/<hostApp>/*.json`；watch |
+| **registry** | 读/校验 `bridges/<hostApp>/*.json`；watch（忽略非 `.json` 临时文件并做选择性刷新）与 `gcDeadBridgeRecords` 僵尸 PID / 孤儿 `.tmp` 清理 |
 | **publisher** | publish / heartbeat / unpublish；`syncHubBundle` 选举写 `hub.js` |
-| **hub runtime** | stdio MCP：聚合、渐进暴露、meta-tools、路由 invoke、`list_changed` |
+| **hub runtime** | stdio MCP：聚合、渐进暴露、6 个内置 meta-tools（含 `at_list_targets`）、目标感知路由、磁盘版本漂移检测、`list_changed` 与审计脱敏加固 |
 | **installer** | 写/修/卸 **`AT Series`**；迁移旧 AT 条目；autoApprove = Hub meta only；写入 progressive discovery env |
 
 覆盖 IDE：Cursor、Kiro、Continue。
@@ -89,7 +89,7 @@ npm test   # 协议一致性、聚合选路、渐进暴露、选举、installer 
 **契约：** [v1 Bridge](docs/protocol/v1.md) + [v2 Hub 暴露](docs/protocol/v2.md)  
 **步骤：** [plugin-integration.md](docs/guides/plugin-integration.md)
 
-1. Bridge：`127.0.0.1` + `x-at-series-token` + `GET /health` / `GET /tools` / `POST /invoke`
+1. Bridge：`127.0.0.1` + `x-at-series-token` + `GET /health`（可附带轻量 `targets` 摘要）/ `GET /tools` / `POST /invoke`
 2. `publish` 到 `~/.at-series/bridges/<hostApp>/<bridgeId>.json`（`protocolVersion: 1`，工具带 `risk`）
 3. MCP 变体：先 `await syncHubBundle`（`bundlePath` = 扩展 `dist/hub.js`），再 `ensureAtSeriesMcpConfig`（只写 **`AT Series`**）
 4. deactivate：`unpublish`（不删 `hub.js`、不卸 MCP 配置）
@@ -167,7 +167,7 @@ await publisher.publish(record);
 
 **Hub 版本选举：** semver 更高 → 覆盖；同版本且 `bundleSha256` 不同 → 覆盖；同 hash → no-op；更低 → 禁止覆盖。
 
-**autoApprove（installer）：** 仅 Hub meta-tools（`at_list_providers`、`at_search_tools`、`at_get_tool`、`at_select_tools`、`at_clear_tool_selection`）。业务工具经 bridge 注册 + `at_select_tools` 暴露；`write`/`exec` 须插件内确认。Installer 同时写入 `AT_SERIES_TOOL_DISCOVERY=auto`、`THRESHOLD=20`、`SELECTION_IDLE_MS=0`、`SELECTION_MAX_CALLS=0`。
+**autoApprove（installer）：** 仅 Hub meta-tools（`at_list_providers`、`at_list_targets`、`at_search_tools`、`at_get_tool`、`at_select_tools`、`at_clear_tool_selection`）。业务工具经 bridge 注册 + `at_select_tools` 暴露；`write`/`exec` 须插件内确认。Installer 同时写入 `AT_SERIES_TOOL_DISCOVERY=auto`、`THRESHOLD=20`、`SELECTION_IDLE_MS=0`、`SELECTION_MAX_CALLS=0`。
 
 **不要：** per-plugin `mcp-server.js` 作产品入口；不要用 `languageModelTools` 暴露同一批工具。
 

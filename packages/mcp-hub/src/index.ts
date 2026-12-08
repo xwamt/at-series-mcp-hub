@@ -14,6 +14,14 @@ export { createBridgeToken, timingSafeEqualToken } from './protocol/token';
 
 // --- registry ---
 export {
+  gcDeadBridgeRecords,
+  isProcessAlive,
+  DEFAULT_ORPHAN_TMP_AGE_MS,
+  DEFAULT_STALE_BRIDGE_RECORD_MS,
+  type GcDeadBridgeRecordsOptions,
+  type GcDeadBridgeRecordsResult
+} from './registry/gc';
+export {
   listBridgeRecords,
   parseBridgeRegistryRecord,
   type ListBridgeRecordsOptions
@@ -51,6 +59,11 @@ export {
   buildListProvidersResult,
   type UnhealthyBridgeInput
 } from './hub/listProviders';
+export {
+  buildListTargetsResult,
+  sanitizeBridgeTargets,
+  sanitizeEndpoint
+} from './hub/targets';
 export { createHubRuntime, type HubRuntime } from './hub/server';
 
 // --- MCP config installer ---

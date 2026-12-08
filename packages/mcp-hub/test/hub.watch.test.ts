@@ -308,4 +308,40 @@ describe('registry watch poll fallback (directory fingerprint, v1 §8.4)', () =>
       handle.close();
     }
   });
+
+  it('ignores non-.json temp files in native fs.watch mode and tightens .at-series dirs to 0700', async () => {
+    const onChange = vi.fn();
+    const handle = watchBridgeRegistry({
+      hostApp,
+      home,
+      onChange,
+      debounceMs: 40
+    });
+
+    try {
+      if (process.platform !== 'win32') {
+        const atDir = path.join(home, '.at-series');
+        const bridgesDir = path.join(atDir, 'bridges');
+        const hostDir = path.join(bridgesDir, hostApp);
+        expect((await fs.stat(atDir)).mode & 0o777).toBe(0o700);
+        expect((await fs.stat(bridgesDir)).mode & 0o777).toBe(0o700);
+        expect((await fs.stat(hostDir)).mode & 0o777).toBe(0o700);
+      }
+
+      if (handle.mode === 'watch') {
+        const tmpFile = path.join(
+          home,
+          '.at-series',
+          'bridges',
+          hostApp,
+          '.atomic.123.tmp'
+        );
+        await fs.writeFile(tmpFile, 'partial', 'utf8');
+        await delay(150);
+        expect(onChange).not.toHaveBeenCalled();
+      }
+    } finally {
+      handle.close();
+    }
+  });
 });

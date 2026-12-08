@@ -67,7 +67,7 @@ Copy and track:
 
 ```text
 AT Series task:
-- [ ] 1. at_list_providers
+- [ ] 1. at_list_targets (when targeting a host/DB/instance) and/or at_list_providers
 - [ ] 2. at_search_tools / at_get_tool (as needed)
 - [ ] 3. at_select_tools — ONE round per task (prefer one pluginId or a small names set)
 - [ ] 4. Refresh tools/list after list_changed (or use GetMcpTools for schemas)
@@ -85,11 +85,14 @@ AT Series task:
 
 | Tool | Use |
 | --- | --- |
+| `at_list_targets` | See connected sessions & configured instances across plugins (`id`, `name`, `kind`, `state`, `pluginId`) — call this **first** when the user mentions an already-connected server/DB/slave |
 | `at_list_providers` | See online `pluginId`s, tool names, healthy bridges |
 | `at_search_tools` | Search catalog by query (optional `pluginId`, `limit`); no full schemas |
 | `at_get_tool` | Full catalog entry + `inputSchema` for one name |
 | `at_select_tools` | Expose tools: `{ pluginIds?, names?, mode?: "replace"\|"add" }` |
 | `at_clear_tool_selection` | Drop selection → meta-only list again (task end only) |
+
+> If `providersWithoutTargetReport` in `at_list_targets` is non-empty, those plugins have not yet adopted `/health.targets` — fall back to `at_select_tools` + their `*_list_*` tool if needed.
 
 Select guidance:
 

@@ -57,9 +57,37 @@ describe('redactSecretsInText', () => {
       'Authorization: [REDACTED]'
     );
   });
+
+  it('redacts URL userinfo passwords (including colons) and query secrets in linear time', () => {
+    expect(
+      redactSecretsInText('postgres://alice:s3cr:et@db.internal:5432/prod?password=xyz')
+    ).toBe('postgres://alice:[REDACTED]@db.internal:5432/prod?password=[REDACTED]');
+    expect(redactSecretsInText('https://user:pass@example.com/a?api_key=k1&ok=1')).toBe(
+      'https://user:[REDACTED]@example.com/a?api_key=[REDACTED]&ok=1'
+    );
+
+    const start = Date.now();
+    expect(redactSecretsInText('a'.repeat(1024 * 1024)).length).toBe(1024 * 1024);
+    expect(redactSecretsInText('http://' + 'a'.repeat(1024 * 1024)).length).toBe(
+      7 + 1024 * 1024
+    );
+    expect(Date.now() - start).toBeLessThan(1000);
+  });
 });
 
 describe('sanitizeForAudit value redaction and truncation', () => {
+  it('handles circular references and excessive nesting depth cleanly', () => {
+    const circular: Record<string, unknown> = { ok: 1 };
+    circular.self = circular;
+    expect(sanitizeForAudit(circular)).toEqual({ ok: 1, self: '[CIRCULAR]' });
+
+    let deep: Record<string, unknown> = { leaf: 'v' };
+    for (let i = 0; i < 20; i += 1) {
+      deep = { child: deep };
+    }
+    const sanitized = JSON.stringify(sanitizeForAudit(deep));
+    expect(sanitized).toContain('[MAX_DEPTH]');
+  });
   it('redacts secrets inside remaining string values', () => {
     const result = sanitizeForAudit({
       url: 'https://example/?token=abc',

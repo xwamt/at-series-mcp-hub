@@ -63,6 +63,30 @@ function directoryFingerprint(dir: string): string {
  * Watch `~/.at-series/bridges/<hostApp>/` for create/update/delete.
  * Prefers `fs.watch`; falls back to polling ≤ 3s when watch throws/unsupported.
  */
+function ensureWatchDirSync(dir: string): void {
+  const resolved = path.resolve(dir);
+  fs.mkdirSync(resolved, { recursive: true, mode: 0o700 });
+  const parsed = path.parse(resolved);
+  const parts = resolved.slice(parsed.root.length).split(path.sep).filter(Boolean);
+  const atIdx = parts.indexOf('.at-series');
+  if (atIdx !== -1) {
+    for (let i = atIdx; i < parts.length; i++) {
+      const level = path.join(parsed.root, ...parts.slice(0, i + 1));
+      try {
+        fs.chmodSync(level, 0o700);
+      } catch {
+        // Windows / restricted FS: best-effort.
+      }
+    }
+  } else {
+    try {
+      fs.chmodSync(resolved, 0o700);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export function watchBridgeRegistry(
   options: WatchBridgeRegistryOptions
 ): WatchBridgeRegistryHandle {
@@ -73,7 +97,7 @@ export function watchBridgeRegistry(
     3000
   );
 
-  fs.mkdirSync(dir, { recursive: true });
+  ensureWatchDirSync(dir);
 
   let closed = false;
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -113,7 +137,14 @@ export function watchBridgeRegistry(
   };
 
   try {
-    watcher = fs.watch(dir, () => {
+    watcher = fs.watch(dir, (_eventType, filename) => {
+      if (
+        typeof filename === 'string' &&
+        filename.length > 0 &&
+        path.extname(filename).toLowerCase() !== '.json'
+      ) {
+        return;
+      }
       schedule();
     });
     watcher.on('error', () => {

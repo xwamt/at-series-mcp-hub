@@ -78,7 +78,7 @@ AT 系列插件（当前已知：`ssh-plugins` / AT Terminal，`jumpserver-plugi
 | D5 | 命名 v1 | 保持现名（AT 短名 + `jumpserver_*`）；冲突则失败/可诊断 |
 | D6 | 命名 v2 | 先双名兼容，再收到统一前缀 |
 | D7 | 多窗口路由 | 按 `pluginId` 折叠同名工具；同插件多 Bridge 智能选路 |
-| D8 | 诊断工具 | v1 必做 `at_list_providers` |
+| D8 | 诊断与资产发现工具 | v1 必做 `at_list_providers`；v2+ 增补 `at_list_targets` 汇总跨插件可操作资产摘要 |
 | D9 | IDE 配置 | 唯一条目名 **`AT Series`**；主动迁移旧本系列条目 |
 | D10 | Hub 版本 | **高 semver 覆盖，禁止降级**；同 semver 仅当 `bundleSha256` 不同才覆盖；结合 protocolVersion |
 | D11 | 协议版本字段 | v1 起 registry/health/tools **显式 `protocolVersion`** |
@@ -90,7 +90,7 @@ AT 系列插件（当前已知：`ssh-plugins` / AT Terminal，`jumpserver-plugi
 | D17 | Bridge API | 统一 **`GET /health`、`GET /tools`、`POST /invoke`** |
 | D18 | 旧 per-plugin MCP | **删除产品入口**，只留 AT Series Hub；配置一并迁移 |
 | D19 | 风险模型 | 三级 **`read` / `write` / `exec`**，由**插件注册时声明** |
-| D20 | autoApprove | 默认 **仅 Hub 五个元工具**（`at_list_providers` / `at_search_tools` / `at_get_tool` / `at_select_tools` / `at_clear_tool_selection`）。**不**把 Bridge 业务工具（含 `risk=read`）写入 autoApprove |
+| D20 | autoApprove | 默认 **仅 Hub 六个元工具**（`at_list_providers` / `at_list_targets` / `at_search_tools` / `at_get_tool` / `at_select_tools` / `at_clear_tool_selection`）。**不**把 Bridge 业务工具（含 `risk=read`）写入 autoApprove |
 | D21 | 目录 | 统一 `~/.at-series/`（mcp + bridges + logs） |
 | D22 | 卸载默认行为 | deactivate **只删自己的 bridge**；不删 hub.js / 不删 MCP 配置 |
 | D23 | 显式清理 | 提供 Repair / Uninstall MCP Config 命令 |
@@ -124,7 +124,7 @@ AT 系列插件（当前已知：`ssh-plugins` / AT Terminal，`jumpserver-plugi
 | H10 | `tools/call` 路由到对应插件 Bridge 的 `/invoke` | P0 |
 | H11 | 同 `pluginId` 多 Bridge 折叠工具并智能选路 | P0 |
 | H12 | 跨 `pluginId` 工具名冲突可诊断，list 中只保留胜者 | P0 |
-| H13 | 内置五个元工具（只读；installer autoApprove 仅这五个） | P0 |
+| H13 | 内置六个元工具（只读；installer autoApprove 仅这六个） | P0 |
 | H14 | 不持有业务凭据，不实现 SSH/JumpServer 业务 | P0 |
 | H15 | 支持 registry 目录 watch；无原生 watch 时轮询兜底 | P1 |
 | H16 | Hub v2 在大目录下支持 discover → select → first-class 工具暴露；可通过 `AT_SERIES_TOOL_DISCOVERY=off` 回退全量 list | P0 |
@@ -164,7 +164,7 @@ AT 系列插件（当前已知：`ssh-plugins` / AT Terminal，`jumpserver-plugi
 | C3 | env 写入 `AT_SERIES_HOST_APP` 及渐进发现/选择键；installer 将 `AT_SERIES_TOOL_SELECTION_IDLE_MS` 写成 `0`（覆盖 Hub 运行时默认 30s） | P0 |
 | C4 | 迁移/清理旧 `AT Terminal` / `AT JumpServer Terminal` 等本系列条目 | P0 |
 | C5 | 不删除用户第三方 MCP 服务器 | P0 |
-| C6 | autoApprove 默认仅五个 Hub 元工具；忽略 `registryTools` / 业务 `risk=read` | P0 |
+| C6 | autoApprove 默认仅六个 Hub 元工具；忽略 `registryTools` / 业务 `risk=read` | P0 |
 | C7 | 安装操作幂等 | P0 |
 | C8 | 提供显式 Uninstall AT Series MCP Config | P1 |
 | C9 | 提供显式 Repair Hub / Config | P1 |
@@ -214,7 +214,7 @@ AT 系列插件（当前已知：`ssh-plugins` / AT Terminal，`jumpserver-plugi
 
 ### 5.4 可运维 / 可诊断
 
-- `at_list_providers` 展示 plugin/bridge 健康、冲突、（如适用）hubTooOld  
+- `at_list_targets` 聚合各健康插件在 `/health` 中上报的脱敏资产摘要，便于 Agent 一步定位目标归属插件  
 - 明确错误：无 Bridge、目标不在线、用户取消、校验失败  
 - Hub 将业务 `tools/call`（不含元工具）写入 `~/.at-series/logs/<hostApp>/` JSONL，供本机排障；不解析命令/SQL 以区分查询与修改  
 
@@ -252,7 +252,7 @@ AT 系列插件（当前已知：`ssh-plugins` / AT Terminal，`jumpserver-plugi
 实现可按下列条目做手工/自动验收：
 
 1. 新装/修复后，IDE MCP 配置中本系列只剩 **`AT Series` 一条**  
-2. 仅启动 Hub、未开任何 AT 插件时，list 基本只有 `at_list_providers`（或等价空 providers）  
+2. 仅启动 Hub、未开任何 AT 插件时，list 仅含 Hub 元工具（`at_list_providers` / `at_list_targets` 等）  
 3. 打开 AT Terminal MCP 窗口后，SSH/SFTP 工具出现；关闭/禁用后消失  
 4. 再启用 JumpServer 后，无需改 MCP 配置即可出现 `jumpserver_*`  
 5. Cursor 与 Kiro 同时运行时，各自 Agent 默认只看到本 IDE 的 Bridge  

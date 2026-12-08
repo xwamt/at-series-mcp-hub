@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuditLogger } from '../src/audit/logger';
 import type { AuditRecord } from '../src/audit/types';
 import { agentOpsLogPath, logsDirForHostApp } from '../src/protocol/paths';
+import { redactSecretsInText, sanitizeForAudit } from '../src/audit/sanitize';
 
 const isWindows = process.platform === 'win32';
 
@@ -337,6 +338,67 @@ describe('AuditLogger env parsing via constructor defaults', () => {
         fs.access(logsDirForHostApp('cursor', home))
       ).rejects.toMatchObject({ code: 'ENOENT' });
     } finally {
+      await fs.rm(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('audit sanitization and stream error safety', () => {
+  it('redacts URL userinfo passwords, secret query params, and handles circular/deep objects', () => {
+    expect(
+      redactSecretsInText(
+        'https://admin:supersecret@db.internal:3306/app?password=p1&api_key=k2&ok=1'
+      )
+    ).toBe(
+      'https://admin:[REDACTED]@db.internal:3306/app?password=[REDACTED]&api_key=[REDACTED]&ok=1'
+    );
+
+    const circular: Record<string, unknown> = { a: 1 };
+    circular.self = circular;
+    const sanitized = sanitizeForAudit(circular) as Record<string, unknown>;
+    expect(sanitized.a).toBe(1);
+    expect(sanitized.self).toBe('[CIRCULAR]');
+
+    let deep: Record<string, unknown> = { leaf: 'ok' };
+    for (let i = 0; i < 20; i++) {
+      deep = { next: deep };
+    }
+    const clamped = sanitizeForAudit(deep) as Record<string, unknown>;
+    let cur: unknown = clamped;
+    for (let i = 0; i < 16; i++) {
+      cur = (cur as Record<string, unknown>).next;
+    }
+    expect(cur).toBe('[MAX_DEPTH]');
+  });
+
+  it('swallows write stream error events without throwing uncaughtException', async () => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'at-series-audit-err-'));
+    const realCreate = fsSync.createWriteStream;
+    let capturedStream: fsSync.WriteStream | undefined;
+    const spy = vi
+      .spyOn(fsSync, 'createWriteStream')
+      .mockImplementation((...args: Parameters<typeof fsSync.createWriteStream>) => {
+        capturedStream = realCreate(...args);
+        return capturedStream;
+      });
+
+    try {
+      const logger = new AuditLogger({
+        enabled: true,
+        home,
+        hostApp: 'cursor',
+        pid: 42,
+        now: () => new Date(2026, 7, 19, 12, 0, 0)
+      });
+      logger.log(record({ toolName: 'first' }));
+      await logger.flush();
+      expect(capturedStream).toBeDefined();
+      capturedStream!.emit('error', new Error('ENOSPC'));
+      // Subsequent log calls after stream death must safely no-op.
+      logger.log(record({ toolName: 'second' }));
+      await logger.close();
+    } finally {
+      spy.mockRestore();
       await fs.rm(home, { recursive: true, force: true });
     }
   });

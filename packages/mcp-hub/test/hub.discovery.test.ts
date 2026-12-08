@@ -123,6 +123,34 @@ describe('searchTools', () => {
     );
     expect(searchTools(catalog, { query: '', limit: 100 })).toHaveLength(3);
   });
+
+  it('supports whitespace-separated multi-token AND matching and ranks name hits ahead of descriptions', () => {
+    const multiCatalog: CatalogToolRef[] = [
+      {
+        entry: tool('db_query', {
+          title: 'Run SQL',
+          description: 'Execute mysql read-only query'
+        }),
+        pluginId: 'at.database'
+      },
+      {
+        entry: tool('jumpserver_mysql_execute_sql', {
+          title: 'Execute MySQL',
+          description: 'Run SQL statement on JumpServer asset'
+        }),
+        pluginId: 'at.jumpserver'
+      }
+    ];
+
+    const hits = searchTools(multiCatalog, { query: 'mysql execute', limit: 20 });
+    expect(hits.map((h) => h.name)).toEqual([
+      'jumpserver_mysql_execute_sql',
+      'db_query'
+    ]);
+    expect(
+      searchTools(multiCatalog, { query: 'mysql redis', limit: 20 })
+    ).toEqual([]);
+  });
 });
 
 describe('buildToolsByPluginId', () => {

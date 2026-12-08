@@ -215,10 +215,19 @@ export class AuditLogger {
       this.pid,
       this.home
     );
-    this.stream = fs.createWriteStream(filePath, {
+    const stream = fs.createWriteStream(filePath, {
       flags: 'a',
       mode: FILE_MODE
     });
+    stream.on('error', (err) => {
+      this.dead = true;
+      if (this.stream === stream) {
+        this.stream = undefined;
+        this.streamDate = undefined;
+      }
+      hubLog.error(`audit log stream error: ${describeError(err)}`);
+    });
+    this.stream = stream;
     this.streamDate = dateStr;
   }
 

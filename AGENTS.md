@@ -78,7 +78,7 @@ PR / 实现声称「接口变更完成」前，Agent 须同时指出：(1) 适�
 | registry / publisher | 读写 `~/.at-series/bridges/<hostApp>/<bridgeId>.json`；heartbeat；unpublish |
 | hub runtime | stdio MCP；聚合/渐进暴露 `tools/list`；路由 `tools/call`；发现/选择元工具；watch + `list_changed` |
 | hub bundle sync | 选举写入 `~/.at-series/mcp/hub.js` + `hub-version.json` |
-| config installer helper | 写/修/卸 **`AT Series`**；迁移旧条目；autoApprove **仅五个 Hub 元工具**（不按业务 `risk=read` 写入） |
+| config installer helper | 写/修/卸 **`AT Series`**；迁移旧条目；autoApprove **仅六个 Hub 元工具**（不按业务 `risk=read` 写入） |
 
 **分发：** npm 发版 → 插件 `dependencies` → 构建把 hub bundle 打进 VSIX → activate 时 sync 到 `~/.at-series`。
 
@@ -173,7 +173,7 @@ at-series-mcp-hub/
    - registry 删除 → 工具消失（+ list_changed）  
    - hub 低版本不能覆盖  
    - 同版本不同 hash 可覆盖  
-   - installer autoApprove 仅五个 Hub 元工具（忽略 `registryTools`）  
+   - installer autoApprove 仅六个 Hub 元工具（忽略 `registryTools`）  
    - 旧 server 名迁移且不删第三方 MCP  
    - `tools/call` 热路径不因无关僵死桥而同步等待 health 超时  
    - 不健康桥在负缓存窗口内不被按需重探  
@@ -219,12 +219,12 @@ Hub v1 **不读**旧 `~/.at-terminal` / `~/.at-jumpserver-terminal` 路径。
 
 ### 8.1 共用必做
 
-- [ ] Bridge：`127.0.0.1` + `GET /health` + `GET /tools` + `POST /invoke`
+- [ ] Bridge：`127.0.0.1` + `GET /health`（推荐附带脱敏 `targets` 摘要）+ `GET /tools` + `POST /invoke`
 - [ ] 主鉴权头 `x-at-series-token`；错误体结构化；建议 2MiB body 上限
 - [ ] Registry：`~/.at-series/bridges/<hostApp>/<bridgeId>.json`，含 `protocolVersion: 1`、`tools[].risk`、心跳 ≤30s
 - [ ] 删除产品入口：`dist/mcp-server.js` 不再写入 IDE MCP；移除 `languageModelTools`
 - [ ] Installer：只写 **`AT Series`** + §9.1 全套 env；调用本仓 helper；迁移旧条目；不删第三方
-- [ ] autoApprove：仅五个 Hub 元工具（纠正「按业务 `risk=read` 写入」或 AT Terminal「全量 autoApprove」）
+- [ ] autoApprove：仅六个 Hub 元工具（纠正「按业务 `risk=read` 写入」或 AT Terminal「全量 autoApprove」）
 - [ ] MCP 构建：把 `hub.js` + `hub-version.json` 打进 VSIX `dist/`；activate 时 `bundlePath` 指向该副本，且 **先** `await syncHubBundle` **再** `ensureAtSeriesMcpConfig`
 - [ ] 非 Cursor/Kiro/Continue（及 Continue 无 `workspaceFolder`）跳过 MCP 配置写入；提供 Repair / Uninstall 命令，deactivate 只 unpublish
 - [ ] 每个 `risk=write|exec` 有插件内确认或等价授权

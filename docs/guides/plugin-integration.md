@@ -26,7 +26,7 @@ Your extension host
 
 Hub v2 may progressively expose a large tool catalog. The agent flow is:
 
-1. Call `at_list_providers`, then `at_search_tools` (and `at_get_tool` when full schema detail is needed).
+1. Call `at_list_targets` (to identify which `pluginId` owns a connected session or configured instance) and/or `at_list_providers`, then `at_search_tools` (and `at_get_tool` when full schema detail is needed).
 2. Call `at_select_tools` with provider IDs and/or tool names.
 3. Refresh `tools/list` after `notifications/tools/list_changed`, then call selected tools as first-class MCP tools.
 4. Prefer `at_clear_tool_selection` (or `replace`) at task boundaries. The Hub also auto-clears selection after idle TTL (`AT_SERIES_TOOL_SELECTION_IDLE_MS`) or optional call budget (`AT_SERIES_TOOL_SELECTION_MAX_CALLS`).
@@ -143,7 +143,82 @@ Transport constraints (protocol §7.1 / §7.8) — a third-party Bridge that ign
 
 #### `GET /health` -> 200
 
-Return identity + `ok: true` + optional `connectedTargets` (used for Hub load-balancing when present; otherwise the Hub falls back to registry `capabilities.connectedTargets`).
+Return identity + `ok: true` + optional `connectedTargets` (used for Hub load-balancing when present; otherwise the Hub falls back to registry `capabilities.connectedTargets`) + optional `targets?: BridgeTargetSummary[]` (used by `at_list_targets`).
+
+#### Report active & configured targets (`GET /health.targets`)
+
+To let agents see which terminals, databases, or instances your plugin holds without guessing `pluginId` first, populate `targets` in `GET /health` using the exported `BridgeTargetSummary` type from `@at-series/mcp-hub`:
+
+```ts
+import {
+  AT_SERIES_BRIDGE_PROTOCOL_VERSION,
+  type BridgeHealthResponse,
+  type BridgeTargetSummary,
+  type HostApp
+} from '@at-series/mcp-hub';
+
+function toOriginEndpoint(rawUrl: string): string | undefined {
+  try {
+    return new URL(rawUrl).origin; // strips userinfo, path, ?query, #fragment
+  } catch {
+    return undefined;
+  }
+}
+
+async function buildHealthResponse(input: {
+  bridgeId: string;
+  pluginVersion: string;
+  hostApp: HostApp;
+  connectedSessions: Array<{ id: string; label: string; address: string; active: boolean }>;
+  savedInstances: Array<{ id: string; label: string; url: string; allowBackgroundAccess: boolean }>;
+  toolCount: number;
+}): Promise<BridgeHealthResponse> {
+  // 1. Connected live sessions (in-memory only; NO remote network I/O)
+  const connected: BridgeTargetSummary[] = input.connectedSessions.map((s) => ({
+    id: s.id,
+    name: s.label,
+    kind: 'ssh',
+    state: 'connected',
+    endpoint: s.address,
+    ...(s.active ? { active: true } : {})
+  }));
+
+  // 2. Configured static instances: MUST enforce the same authorization gate
+  //    as your business list tool (e.g. allowBackgroundAccess === true).
+  const configured: BridgeTargetSummary[] = input.savedInstances
+    .filter((inst) => inst.allowBackgroundAccess)
+    .map((inst) => ({
+      id: inst.id,
+      name: inst.label,
+      kind: 'example',
+      state: 'configured',
+      endpoint: toOriginEndpoint(inst.url)
+    }));
+
+  return {
+    ok: true,
+    protocolVersion: AT_SERIES_BRIDGE_PROTOCOL_VERSION,
+    bridgeId: input.bridgeId,
+    pluginId: 'at.example',
+    pluginDisplayName: 'AT Example',
+    pluginVersion: input.pluginVersion,
+    hostApp: input.hostApp,
+    pid: process.pid,
+    updatedAt: Date.now(),
+    connectedTargets: connected.length,
+    toolCount: input.toolCount,
+    // Return [] when authorized/connected list is empty; omit only if unsupported.
+    targets: [...connected, ...configured]
+  };
+}
+```
+
+Requirements (normative in [v1.md §7.4](../protocol/v1.md#optional-targets-summary-array-in-get-health)):
+
+- **Zero network I/O:** Construct `targets` from in-memory state or local config only.
+- **Keep registry disk files lean:** Do NOT write `targets` into `~/.at-series/bridges/<hostApp>/<bridgeId>.json`; keep only `capabilities.connectedTargets` there.
+- **Authorization parity & redaction:** Never include disabled/unauthorized instances, passwords, tokens, private keys, or secret query strings.
+- **Omitted vs `[]`:** Omitting `targets` places your plugin in `providersWithoutTargetReport`; returning `targets: []` indicates support with currently zero targets.
 
 #### `GET /tools` -> 200
 
@@ -337,6 +412,7 @@ Resulting Cursor/Kiro shape:
       },
       "autoApprove": [
         "at_list_providers",
+        "at_list_targets",
         "at_search_tools",
         "at_get_tool",
         "at_select_tools",
@@ -365,6 +441,7 @@ Migrate away:
 
 - [ ] Only `AT Series` appears in IDE MCP config after install/repair
 - [ ] `at_list_providers` shows your plugin under current hostApp
+- [ ] `at_list_targets` shows your connected/authorized targets without exposing secrets or unauthorized instances
 - [ ] Your tools appear in MCP `tools/list` only while extension window is alive
 - [ ] Disabling extension removes tools without deleting hub.js or MCP config
 - [ ] Second AT plugin tools appear without config edits

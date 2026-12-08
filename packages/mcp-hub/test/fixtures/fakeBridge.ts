@@ -6,6 +6,7 @@ import {
   type BridgeHealthResponse,
   type BridgeInvokeRequest,
   type BridgeInvokeSuccess,
+  type BridgeTargetSummary,
   type BridgeToolsResponse,
   type HostApp,
   type ToolCatalogEntry
@@ -31,6 +32,10 @@ export type FakeBridgeOptions = {
     | { status: number; body: BridgeInvokeSuccess | BridgeErrorBody }
     | BridgeInvokeSuccess
     | BridgeErrorBody;
+  /** Optional lightweight targets reported in /health (static or dynamic getter). */
+  targets?: BridgeTargetSummary[] | (() => BridgeTargetSummary[] | undefined);
+  /** Optional connectedTargets count override (static or dynamic getter). */
+  connectedTargets?: number | (() => number);
   /** Abort the invoke socket (transport failure tests). */
   destroyOnInvoke?: boolean;
 };
@@ -129,6 +134,12 @@ export async function startFakeBridge(
       } catch {
         // Ignore hook failures; still return healthy for fixture simplicity.
       }
+      const resolvedConnectedTargets =
+        typeof options.connectedTargets === 'function'
+          ? options.connectedTargets()
+          : (options.connectedTargets ?? 1);
+      const resolvedTargets =
+        typeof options.targets === 'function' ? options.targets() : options.targets;
       const body: BridgeHealthResponse = {
         ok: true,
         protocolVersion: AT_SERIES_BRIDGE_PROTOCOL_VERSION,
@@ -139,8 +150,9 @@ export async function startFakeBridge(
         hostApp,
         pid,
         updatedAt,
-        connectedTargets: 1,
-        toolCount: tools.length
+        connectedTargets: resolvedConnectedTargets,
+        toolCount: tools.length,
+        ...(resolvedTargets !== undefined ? { targets: resolvedTargets } : {})
       };
       sendJson(res, 200, body);
       return;

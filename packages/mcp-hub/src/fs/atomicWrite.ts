@@ -145,7 +145,12 @@ export type EnsureDirOptions = {
   mode?: number | 'preserve';
 };
 
-/** Create every missing level at 0700; `recursive` only applies mode to the leaf. */
+/**
+ * Create every missing level at 0700; `mkdir(recursive)` only applies mode to
+ * the leaf, and pre-existing intermediate directories inside `.at-series` may
+ * have been created with a laxer mode (e.g. 0755), so tighten all created
+ * levels plus every segment from `.at-series` down to `dir`.
+ */
 export async function ensureDir(
   dir: string,
   options?: EnsureDirOptions
@@ -155,8 +160,54 @@ export async function ensureDir(
     await fs.mkdir(dir, { recursive: true });
     return;
   }
+
+  const levelsToTighten = await collectLevelsToTighten(dir);
   await fs.mkdir(dir, { recursive: true, mode });
-  await tryChmod(dir, mode);
+  for (const level of levelsToTighten) {
+    await tryChmod(level, mode);
+  }
+}
+
+async function collectLevelsToTighten(dir: string): Promise<string[]> {
+  const resolved = path.resolve(dir);
+  const missing: string[] = [];
+  let cursor = resolved;
+  for (;;) {
+    if (await pathExists(cursor)) {
+      break;
+    }
+    missing.push(cursor);
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      break;
+    }
+    cursor = parent;
+  }
+
+  // Also include every segment starting at `.at-series` so pre-existing
+  // intermediate directories (e.g. ~/.at-series/bridges) are tightened too.
+  const atSeriesLevels: string[] = [];
+  const parsed = path.parse(resolved);
+  const parts = resolved.slice(parsed.root.length).split(path.sep).filter(Boolean);
+  const atIdx = parts.indexOf('.at-series');
+  if (atIdx !== -1) {
+    for (let i = atIdx; i < parts.length; i++) {
+      atSeriesLevels.push(path.join(parsed.root, ...parts.slice(0, i + 1)));
+    }
+  }
+
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  for (const level of [...missing.reverse(), ...atSeriesLevels]) {
+    if (!seen.has(level)) {
+      seen.add(level);
+      ordered.push(level);
+    }
+  }
+  if (!seen.has(resolved)) {
+    ordered.push(resolved);
+  }
+  return ordered;
 }
 
 export async function tryChmod(target: string, mode: number): Promise<void> {

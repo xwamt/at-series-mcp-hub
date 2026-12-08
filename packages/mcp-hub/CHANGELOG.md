@@ -1,8 +1,98 @@
 # Changelog
 
 All notable changes to `@at-series/mcp-hub`.
-This package is consumed by AT Terminal, AT JumpServer, AT Grafana, and AT Nacos —
+This package is consumed by AT Terminal, AT JumpServer, AT Grafana, AT Nacos, AT Jenkins, and AT Database —
 every entry below is written for those plugin authors.
+
+## 0.4.0
+
+### Added
+
+- **Cross-plugin operable target discovery (`at_list_targets` + `GET /health.targets`)**
+  ([protocol/v1.md §7.4](../../docs/protocol/v1.md#optional-targets-summary-array-in-get-health),
+  [protocol/v2.md §3.4](../../docs/protocol/v2.md#34-at_list_targets)):
+  - Added the 6th Hub built-in meta-tool `at_list_targets` (`risk: "read"`, always
+    exposed, included in installer `autoApprove`, excluded from `agent-ops` audit
+    logs). Agents can now inspect connected sessions and configured instances
+    across all healthy plugins (`pluginId`, `id`, `name`, `kind`, `state`,
+    `endpoint`, `active`, `meta`) in one call before calling `at_select_tools`.
+  - Extended `BridgeHealthResponse` (`GET /health`) with an optional
+    `targets?: BridgeTargetSummary[]` array. Bridges build this purely from
+    in-memory / local configuration state (no remote network I/O; never written
+    to disk registry files) and MUST apply the same background-access
+    authorization filter as their business `*_list_*` tools.
+  - Added Hub-side defensive sanitization (`sanitizeBridgeTargets`,
+    `sanitizeEndpoint`): strips URL userinfo and `?query`/`#fragment`, removes
+    secret-like `meta` keys, clamps strings to 128 chars, caps `meta` at 6
+    primitive keys, and caps per-bridge targets at 50 (`active` > `connected` >
+    `configured`).
+  - `at_list_targets` runs a lightweight health-only pass (`GET /health` only,
+    no `GET /tools`) with a 1 s TTL (`DEFAULT_TARGETS_REFRESH_TTL_MS`),
+    deduplicates `configured` entries across same-`pluginId` windows while
+    retaining per-window `connected` sessions, and lists healthy Bridges that
+    omit `targets` in `providersWithoutTargetReport`.
+- Exported `TargetConnectionState`, `BridgeTargetSummary`, `ListTargetsArgs`,
+  `ListedTarget`, `ListTargetsResult`, `MAX_BRIDGE_TARGETS`,
+  `TARGET_FIELD_MAX_CHARS`, `TARGET_META_MAX_KEYS`,
+  `DEFAULT_TARGETS_REFRESH_TTL_MS`, `buildListTargetsResult`,
+  `sanitizeBridgeTargets`, and `sanitizeEndpoint`.
+- **Dead-PID & orphan temp-file registry garbage collection**
+  ([protocol/v1.md §5](../../docs/protocol/v1.md#5-registry-directory-files-and-atomic-updates)):
+  - Added `gcDeadBridgeRecords`, `isProcessAlive`, `DEFAULT_ORPHAN_TMP_AGE_MS`,
+    and `DEFAULT_STALE_BRIDGE_RECORD_MS`. Hub startup and periodic maintenance
+    prune dead-PID bridge records (`pid` dead beyond grace window) and aged
+    orphan `.*.tmp` files while checking live processes with `process.kill(pid, 0)`.
+- **On-disk `hub-version.json` drift detection in `at_list_providers`**
+  ([protocol/v2.md §3.1](../../docs/protocol/v2.md#31-at_list_providers)):
+  - Added optional `diskHubVersion` and `hubRestartRequired` fields to
+    `ListProvidersResult` so agents can detect when a newer on-disk `hub.js`
+    has been deployed after the running Hub process started.
+
+### Changed
+
+- **Target-aware tool call routing (`orderBridgesForTool`)**
+  ([protocol/v1.md §8.3](../../docs/protocol/v1.md#83-tool-call-routing)):
+  - `orderBridgesForTool(name, bridges, args?)` and `tools/call` now inspect
+    request string arguments (such as `connectionId`, `sessionId`, `targetId`,
+    `instance`, `endpoint`) against each Bridge's cached `targets` summary and
+    rank matching connected/configured Bridges ahead of generic `active` ties.
+- **Selective `fs.watch` refresh & temp-file filtering**
+  ([protocol/v1.md §8.4](../../docs/protocol/v1.md#84-refresh-and-caching-model)):
+  - `watchBridgeRegistry` ignores non-`.json` temporary files (e.g. `.tmp`),
+    and the Hub tracks per-record signatures (`lastSeenRecordSig`) so a change in
+    one plugin triggers targeted probing of changed records without bypassing
+    `HEALTHY_REPROBE_MS` / `UNHEALTHY_BACKOFF_MS` for untouched sibling Bridges.
+- **Multi-token AND search & relevance ranking in `at_search_tools`**
+  ([protocol/v2.md §3.2](../../docs/protocol/v2.md#32-at_search_tools)):
+  - `searchTools` splits whitespace-separated query tokens, requires all tokens to
+    match across tool metadata, and ranks exact/prefix name matches above
+    description/provider matches.
+- **`at_list_targets` empty-pool demand refresh**
+  ([protocol/v2.md §3.4](../../docs/protocol/v2.md#34-at_list_targets)):
+  - When `healthyBridges.length === 0`, `at_list_targets` triggers a demand
+    refresh even within `DEFAULT_TARGETS_REFRESH_TTL_MS` so newly started
+    plugins are picked up immediately.
+
+### Security & Hardening
+
+- **Recursive `0700` `.at-series` directory tightening**:
+  - `ensureDir` (`atomicWrite.ts`) and `watchBridgeRegistry` (`watch.ts`) tighten
+    newly created and existing `.at-series` ancestor/intermediate directories to
+    `0700`.
+- **Audit logger & sanitizer hardening**:
+  - Added an `error` listener to the audit `WriteStream` so disk/FD errors fall
+    back to stderr instead of crashing the Hub process.
+  - Added linear-time ($O(N)$) URL userinfo password redaction, additional query
+    secret parameters, and circular-reference (`[CIRCULAR]`) + `MAX_SANITIZE_DEPTH`
+    (`16`, `[MAX_DEPTH]`) guards in `audit/sanitize.ts`.
+
+### Migration
+
+Bridge wire `protocolVersion` stays **`1`** and Hub `protocolVersion` stays
+**`2`**. Un-upgraded Bridges continue to work and appear under
+`providersWithoutTargetReport`. Upgrade plugins to `@at-series/mcp-hub@^0.4.0`
+and re-bundle `dist/hub.js` so `syncHubBundle` elects `0.4.0` and
+`ensureAtSeriesMcpConfig` updates `autoApprove` to include `at_list_targets`.
 
 ## 0.3.4
 

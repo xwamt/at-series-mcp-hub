@@ -375,4 +375,23 @@ describe('ensureDir', () => {
       expect(await modeOf(dir)).toBe(0o755);
     }
   );
+
+  it.skipIf(isWindows)(
+    'tightens pre-existing lax intermediate directories under .at-series to 0700',
+    async () => {
+      const atRoot = path.join(root, '.at-series');
+      const bridges = path.join(atRoot, 'bridges');
+      const leaf = path.join(bridges, 'cursor');
+      await fs.mkdir(leaf, { recursive: true, mode: 0o755 });
+      await fs.chmod(atRoot, 0o755);
+      await fs.chmod(bridges, 0o755);
+      await fs.chmod(leaf, 0o755);
+
+      await ensureDir(leaf);
+
+      expect(await modeOf(atRoot)).toBe(0o700);
+      expect(await modeOf(bridges)).toBe(0o700);
+      expect(await modeOf(leaf)).toBe(0o700);
+    }
+  );
 });

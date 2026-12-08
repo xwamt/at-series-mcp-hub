@@ -309,6 +309,7 @@ describe('P0a e2e functional', () => {
     ).toBe('0');
     expect(cursorCfg.mcpServers[MCP_SERVER_DISPLAY_NAME].autoApprove).toEqual([
       'at_list_providers',
+      'at_list_targets',
       'at_search_tools',
       'at_get_tool',
       'at_select_tools',

@@ -113,29 +113,61 @@ export function searchTools(
   catalog: CatalogToolRef[],
   options: { query: string; pluginId?: string; limit: number }
 ): ToolSearchHit[] {
-  const query = options.query.toLowerCase();
+  const trimmed = options.query.trim().toLowerCase();
   const limit = Number.isFinite(options.limit)
     ? Math.min(50, Math.max(1, options.limit))
     : 1;
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+
+  const scored: Array<{ hit: ToolSearchHit; score: number; index: number }> = [];
 
   // Matching runs on the full description; only the returned hit is
   // truncated (v2 §3.2). at_get_tool still serves the complete text.
-  return catalog
-    .filter(
-      ({ entry, pluginId }) =>
-        (options.pluginId === undefined || pluginId === options.pluginId) &&
-        [entry.name, entry.title, entry.description].some((value) =>
-          value.toLowerCase().includes(query)
-        )
-    )
-    .slice(0, limit)
-    .map(({ entry, pluginId }) => ({
-      name: entry.name,
-      title: entry.title,
-      description: entry.description.slice(0, SEARCH_DESCRIPTION_MAX_CHARS),
-      risk: entry.risk,
-      pluginId
-    }));
+  for (let i = 0; i < catalog.length; i++) {
+    const { entry, pluginId } = catalog[i]!;
+    if (options.pluginId !== undefined && pluginId !== options.pluginId) {
+      continue;
+    }
+
+    const nameLower = entry.name.toLowerCase();
+    const titleLower = entry.title.toLowerCase();
+    const descLower = entry.description.toLowerCase();
+
+    let score = 0;
+    if (tokens.length > 0) {
+      const combined = `${nameLower} ${titleLower} ${descLower}`;
+      if (!tokens.every((tok) => combined.includes(tok))) {
+        continue;
+      }
+      if (nameLower.includes(trimmed)) score += 100;
+      else if (titleLower.includes(trimmed)) score += 60;
+      else if (descLower.includes(trimmed)) score += 30;
+
+      for (const tok of tokens) {
+        if (nameLower.includes(tok)) score += 10;
+        else if (titleLower.includes(tok)) score += 5;
+        else score += 1;
+      }
+    }
+
+    scored.push({
+      hit: {
+        name: entry.name,
+        title: entry.title,
+        description: entry.description.slice(0, SEARCH_DESCRIPTION_MAX_CHARS),
+        risk: entry.risk,
+        pluginId
+      },
+      score,
+      index: i
+    });
+  }
+
+  if (tokens.length > 0) {
+    scored.sort((a, b) => b.score - a.score || a.index - b.index);
+  }
+
+  return scored.slice(0, limit).map((item) => item.hit);
 }
 
 export function buildToolsByPluginId(

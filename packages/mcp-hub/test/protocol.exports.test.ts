@@ -30,6 +30,7 @@ describe('protocol exports', () => {
         'at_clear_tool_selection',
         'at_get_tool',
         'at_list_providers',
+        'at_list_targets',
         'at_search_tools',
         'at_select_tools'
       ].sort()

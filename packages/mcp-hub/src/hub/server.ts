@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
 import os from 'node:os';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import semver from 'semver';
 import { AuditLogger } from '../audit/logger';
 import type { AuditRecord, AuditStatus } from '../audit/types';
 import {
@@ -12,6 +14,7 @@ import {
 import type {
   HostApp,
   ListProvidersResult,
+  ListTargetsArgs,
   ToolCatalogEntry,
   ToolDiscoveryMode,
   ToolRisk
@@ -21,8 +24,15 @@ import {
   AT_SERIES_TOOL_DISCOVERY_THRESHOLD_ENV,
   AT_SERIES_TOOL_SELECTION_IDLE_MS_ENV,
   AT_SERIES_TOOL_SELECTION_MAX_CALLS_ENV,
+  DEFAULT_TARGETS_REFRESH_TTL_MS,
   normalizeToolRisk
 } from '../protocol/index';
+import { bridgeRecordPath, hubVersionPath } from '../protocol/paths';
+import {
+  DEFAULT_ORPHAN_TMP_AGE_MS,
+  gcDeadBridgeRecords,
+  isProcessAlive
+} from '../registry/gc';
 import { listBridgeRecords } from '../registry/read';
 import {
   watchBridgeRegistry,
@@ -38,6 +48,7 @@ import {
   buildListProvidersResult,
   type UnhealthyBridgeInput
 } from './listProviders';
+import { buildListTargetsResult, sanitizeBridgeTargets } from './targets';
 import { describeError, hubLog } from './logger';
 import {
   buildToolsByPluginId,
@@ -64,6 +75,34 @@ const HUB_META_TOOLS: ToolCatalogEntry[] = [
     description: `List registered AT Series plugin bridges and their tools for this IDE host. ${META_TOOL_DESCRIPTION}`,
     risk: 'read',
     inputSchema: { type: 'object', properties: {} }
+  },
+  {
+    name: 'at_list_targets',
+    title: 'List AT Series targets',
+    description: `List connected sessions and configured targets (terminals, JumpServer assets, databases, Grafana/Nacos/Jenkins instances) across healthy plugins to identify the owning pluginId before at_select_tools. ${META_TOOL_DESCRIPTION}`,
+    risk: 'read',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pluginId: {
+          type: 'string',
+          description: 'Filter by provider pluginId (e.g. at.jumpserver, at.terminal, at.database).'
+        },
+        kind: {
+          type: 'string',
+          description: 'Filter by target kind (e.g. mysql, ssh, redis, grafana, nacos, jenkins).'
+        },
+        state: {
+          type: 'string',
+          enum: ['connected', 'configured', 'all'],
+          description: 'Filter by target state. Default: "all".'
+        },
+        query: {
+          type: 'string',
+          description: 'Case-insensitive substring match against name, endpoint, id, kind, pluginId, and meta values.'
+        }
+      }
+    }
   },
   {
     name: 'at_search_tools',
@@ -283,6 +322,8 @@ export async function createHubRuntime(options: {
   selectionMaxCalls?: number;
   /** Override the 15s selection winner grace window (tests). */
   selectionWinnerGraceMs?: number;
+  /** Override the 1s at_list_targets lightweight /health refresh TTL (tests). */
+  targetsRefreshTtlMs?: number;
   /** Invoked when the aggregated tool-name set changes (after baseline). */
   onToolsListChanged?: () => void;
 }): Promise<HubRuntime> {
@@ -306,6 +347,8 @@ export async function createHubRuntime(options: {
   );
   const selectionWinnerGraceMs =
     options.selectionWinnerGraceMs ?? SELECTION_WINNER_GRACE_MS;
+  const targetsRefreshTtlMs =
+    options.targetsRefreshTtlMs ?? DEFAULT_TARGETS_REFRESH_TTL_MS;
   const auditLogger = AuditLogger.fromEnv({
     home: options.home ?? os.homedir(),
     hostApp: options.hostApp
@@ -337,15 +380,24 @@ export async function createHubRuntime(options: {
 
   /** Unix ms of the last completed refresh pass; `0` until the baseline lands. */
   let lastSuccessRefreshAt = 0;
+  /** Unix ms of the last completed /health pass for at_list_targets. */
+  let lastHealthTargetsRefreshAt = 0;
+  /** Unix ms of the last orphan .tmp GC sweep. */
+  let lastTmpGcAt = 0;
+  /** Disk hub-version semver we already warned about on stderr. */
+  let warnedHubOutdatedVersion: string | undefined;
   /** bridgeId → last successful /health probe (drives HEALTHY_REPROBE_MS skips). */
   const lastSuccessAt = new Map<string, number>();
   /** bridgeId → last probe/invoke transport failure (drives UNHEALTHY_BACKOFF_MS skips). */
   const lastFailureAt = new Map<string, number>();
+  /** bridgeId → registry record fingerprint for selective watch refreshes. */
+  const lastSeenRecordSig = new Map<string, string>();
 
   /** Shared in-flight refresh; coalesces concurrent callers onto one trailing pass. */
   let refreshShared:
     | Promise<AggregatedCatalog & { providers: ListProvidersResult }>
     | undefined;
+  let healthTargetsRefreshShared: Promise<void> | undefined;
   let queuedReason: HubRefreshReason | undefined;
 
   function catalogToolRefs(): CatalogToolRef[] {
@@ -488,40 +540,89 @@ export async function createHubRuntime(options: {
     rebuildDerivedState(now);
   }
 
+  async function readDiskHubVersion(): Promise<string | undefined> {
+    try {
+      const text = await fs.readFile(
+        hubVersionPath(options.home ?? os.homedir()),
+        'utf8'
+      );
+      const parsed = JSON.parse(text) as { version?: unknown };
+      return typeof parsed?.version === 'string' && semver.valid(parsed.version)
+        ? parsed.version
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function recordSignature(record: HealthyBridge['record']): string {
+    return [
+      record.port,
+      record.token,
+      record.updatedAt,
+      record.capabilities?.connectedTargets ?? '',
+      record.tools.map((t) => t.name).join(',')
+    ].join('\0');
+  }
+
   async function refreshCatalogOnce(reason: HubRefreshReason): Promise<
     AggregatedCatalog & { providers: ListProvidersResult }
   > {
+    const passStartedAt = Date.now();
+    if (passStartedAt - lastTmpGcAt >= DEFAULT_ORPHAN_TMP_AGE_MS) {
+      lastTmpGcAt = passStartedAt;
+      void gcDeadBridgeRecords({
+        hostApp: options.hostApp,
+        home: options.home,
+        staleMs: Number.POSITIVE_INFINITY,
+        orphanTmpAgeMs: DEFAULT_ORPHAN_TMP_AGE_MS,
+        now: passStartedAt
+      }).catch(() => undefined);
+    }
+
     const records = await listBridgeRecords({
       hostApp: options.hostApp,
       home: options.home
     });
-    const passStartedAt = Date.now();
     const cachedHealthy = new Map(
       healthyBridges.map((bridge) => [bridge.record.bridgeId, bridge])
     );
 
     type ProbeResult =
       | { kind: 'healthy'; entry: HealthyBridge }
-      | { kind: 'unhealthy'; entry: UnhealthyBridgeInput };
+      | { kind: 'unhealthy'; entry: UnhealthyBridgeInput }
+      | { kind: 'gc' };
 
     // Safe to Promise.all: each probe converts its own failure into
     // `unhealthy`, so no element can reject.
     const probes = await Promise.all(
       records.map(async (record): Promise<ProbeResult> => {
         const bridgeId = record.bridgeId;
+        const sig = recordSignature(record);
+        const prevSig = lastSeenRecordSig.get(bridgeId);
+        lastSeenRecordSig.set(bridgeId, sig);
 
-        // v1 §5: three missed heartbeats — no HTTP, listed unhealthy, no tools.
+        // v1 §5: three missed heartbeats — no HTTP, listed unhealthy, no tools;
+        // if the owning pid is confirmed dead (ESRCH), GC the dead record.
         if (passStartedAt - record.updatedAt > STALE_RECORD_MS) {
+          if (!isProcessAlive(record.pid)) {
+            await fs
+              .unlink(bridgeRecordPath(options.hostApp, bridgeId, options.home))
+              .catch(() => undefined);
+            lastSeenRecordSig.delete(bridgeId);
+            return { kind: 'gc' };
+          }
           return { kind: 'unhealthy', entry: { record, status: 'unhealthy' } };
         }
 
         const lastFailure = lastFailureAt.get(bridgeId);
         const lastSuccess = lastSuccessAt.get(bridgeId);
 
-        // Negative cache (v1 §8.4): an on-demand pass must not re-pay a probe
-        // timeout for a bridge that just failed; the timer still re-probes it.
+        // Negative cache (v1 §8.4): an on-demand pass (or selective watch pass
+        // on an untouched record) must not re-pay a probe timeout for a bridge
+        // that just failed; the timer still re-probes it.
         if (
-          reason === 'demand' &&
+          (reason === 'demand' || (reason === 'watch' && prevSig === sig)) &&
           lastFailure !== undefined &&
           passStartedAt - lastFailure < UNHEALTHY_BACKOFF_MS
         ) {
@@ -531,10 +632,10 @@ export async function createHubRuntime(options: {
             : { kind: 'unhealthy', entry: { record, status: 'unhealthy' } };
         }
 
-        // Timer passes skip healthy bridges probed successfully within 15s
-        // (v1 §8.4) — the 5s tick then only costs HTTP for failed bridges.
+        // Timer passes (and selective watch passes for untouched records) skip
+        // healthy bridges probed successfully within 15s (v1 §8.4).
         if (
-          reason === 'timer' &&
+          (reason === 'timer' || (reason === 'watch' && prevSig === sig)) &&
           lastSuccess !== undefined &&
           passStartedAt - lastSuccess < HEALTHY_REPROBE_MS &&
           (lastFailure === undefined || lastFailure <= lastSuccess)
@@ -567,6 +668,8 @@ export async function createHubRuntime(options: {
         // Hub builtins are reserved: they never become Bridge routing winners.
         tools = tools.filter(({ name }) => !META_TOOL_NAMES.has(name));
 
+        const sanitized = sanitizeBridgeTargets(healthOutcome.value.targets);
+
         return {
           kind: 'healthy',
           entry: {
@@ -575,7 +678,9 @@ export async function createHubRuntime(options: {
             connectedTargets: connectedTargetsForBridge(
               healthOutcome.value,
               record
-            )
+            ),
+            targets: sanitized.targets,
+            targetsTruncated: sanitized.truncated
           }
         };
       })
@@ -589,7 +694,7 @@ export async function createHubRuntime(options: {
     for (const probe of probes) {
       if (probe.kind === 'healthy') {
         nextHealthy.push(probe.entry);
-      } else {
+      } else if (probe.kind === 'unhealthy') {
         nextUnhealthy.push(probe.entry);
       }
     }
@@ -597,8 +702,12 @@ export async function createHubRuntime(options: {
     healthyBridges = nextHealthy;
     unhealthyBridges = nextUnhealthy;
 
-    // Probe history for unregistered bridges is dead weight; drop it.
-    const liveIds = new Set(records.map((record) => record.bridgeId));
+    // Probe history for unregistered or GC'd bridges is dead weight; drop it.
+    const liveIds = new Set(
+      records
+        .filter((_, idx) => probes[idx]?.kind !== 'gc')
+        .map((record) => record.bridgeId)
+    );
     for (const id of [...lastSuccessAt.keys()]) {
       if (!liveIds.has(id)) {
         lastSuccessAt.delete(id);
@@ -609,6 +718,11 @@ export async function createHubRuntime(options: {
         lastFailureAt.delete(id);
       }
     }
+    for (const id of [...lastSeenRecordSig.keys()]) {
+      if (!liveIds.has(id)) {
+        lastSeenRecordSig.delete(id);
+      }
+    }
 
     rebuildDerivedState(Date.now());
     maybeAutoClearSelection();
@@ -617,6 +731,7 @@ export async function createHubRuntime(options: {
     // above still reflected the registry read, and watch deletions arrive as
     // full-probe 'watch' passes anyway.
     lastSuccessRefreshAt = Date.now();
+    lastHealthTargetsRefreshAt = lastSuccessRefreshAt;
 
     return { ...catalog, providers: providersResult };
   }
@@ -668,6 +783,98 @@ export async function createHubRuntime(options: {
     await (refreshShared ?? refreshCatalog({ reason: 'demand' }));
   }
 
+  /**
+   * Lightweight health-only refresh for `at_list_targets` (v2 §3.4):
+   * probes GET /health concurrently on current healthy, non-stale bridges when
+   * the 1s TTL has expired, without touching disk or GET /tools.
+   */
+  async function refreshHealthForTargets(): Promise<void> {
+    if (healthyBridges.length === 0) {
+      await refreshCatalog({ reason: 'demand' });
+      return;
+    }
+    if (Date.now() - lastHealthTargetsRefreshAt <= targetsRefreshTtlMs) {
+      return;
+    }
+    if (healthTargetsRefreshShared) {
+      return healthTargetsRefreshShared;
+    }
+
+    healthTargetsRefreshShared = (async () => {
+      try {
+        const passStartedAt = Date.now();
+        const snapshot = [...healthyBridges];
+        if (snapshot.length === 0) {
+          lastHealthTargetsRefreshAt = passStartedAt;
+          return;
+        }
+
+        const outcomes = await Promise.all(
+          snapshot.map(async (bridge) => {
+            const bridgeId = bridge.record.bridgeId;
+            if (passStartedAt - bridge.record.updatedAt > STALE_RECORD_MS) {
+              return { bridgeId, ok: false as const };
+            }
+            try {
+              const health = await bridgeGetHealth(bridge.record);
+              return { bridgeId, ok: true as const, health };
+            } catch {
+              return { bridgeId, ok: false as const };
+            }
+          })
+        );
+
+        const byId = new Map(outcomes.map((o) => [o.bridgeId, o]));
+        let structureChanged = false;
+        const nextHealthy: HealthyBridge[] = [];
+        const newlyUnhealthy: UnhealthyBridgeInput[] = [];
+
+        for (const bridge of healthyBridges) {
+          const outcome = byId.get(bridge.record.bridgeId);
+          if (!outcome) {
+            nextHealthy.push(bridge);
+            continue;
+          }
+          if (!outcome.ok) {
+            lastFailureAt.set(bridge.record.bridgeId, Date.now());
+            newlyUnhealthy.push({ record: bridge.record, status: 'unhealthy' });
+            structureChanged = true;
+            continue;
+          }
+          lastSuccessAt.set(bridge.record.bridgeId, Date.now());
+          lastFailureAt.delete(bridge.record.bridgeId);
+          const nextConnected = connectedTargetsForBridge(
+            outcome.health,
+            bridge.record
+          );
+          if (nextConnected !== bridge.connectedTargets) {
+            structureChanged = true;
+          }
+          const sanitized = sanitizeBridgeTargets(outcome.health.targets);
+          nextHealthy.push({
+            ...bridge,
+            connectedTargets: nextConnected,
+            targets: sanitized.targets,
+            targetsTruncated: sanitized.truncated
+          });
+        }
+
+        healthyBridges = nextHealthy;
+        if (newlyUnhealthy.length > 0) {
+          unhealthyBridges = [...unhealthyBridges, ...newlyUnhealthy];
+        }
+        if (structureChanged) {
+          rebuildDerivedState(Date.now());
+        }
+        lastHealthTargetsRefreshAt = Date.now();
+      } finally {
+        healthTargetsRefreshShared = undefined;
+      }
+    })();
+
+    return healthTargetsRefreshShared;
+  }
+
   async function listToolsForMcp(): Promise<ToolCatalogEntry[]> {
     maybeAutoClearSelection();
     if (refreshShared) {
@@ -693,13 +900,91 @@ export async function createHubRuntime(options: {
 
     if (name === 'at_list_providers') {
       touchSelectionActivity();
+      const diskVersion = await readDiskHubVersion();
+      const hubRestartRequired = Boolean(
+        diskVersion &&
+          semver.valid(options.hubVersion) &&
+          semver.gt(diskVersion, options.hubVersion)
+      );
+      if (hubRestartRequired && diskVersion && warnedHubOutdatedVersion !== diskVersion) {
+        warnedHubOutdatedVersion = diskVersion;
+        hubLog.warn(
+          `running Hub ${options.hubVersion} is older than on-disk ${diskVersion}; restart AT Series MCP server to pick up new capabilities`
+        );
+      }
+      const payload: ListProvidersResult = hubRestartRequired
+        ? {
+            ...providersResult,
+            diskHubVersion: diskVersion,
+            hubRestartRequired: true
+          }
+        : providersResult;
       return {
         content: [
           {
             type: 'text',
             // Compact JSON (v2 §3.1): pretty-printing only inflated the
             // context every provider listing pays for.
-            text: JSON.stringify(providersResult)
+            text: JSON.stringify(payload)
+          }
+        ]
+      };
+    }
+
+    if (name === 'at_list_targets') {
+      touchSelectionActivity();
+      const filters: ListTargetsArgs = {};
+      if (args.pluginId !== undefined) {
+        if (typeof args.pluginId !== 'string' || args.pluginId.trim() === '') {
+          return errorText(
+            'VALIDATION_ERROR',
+            'pluginId must be a non-empty string'
+          );
+        }
+        filters.pluginId = args.pluginId;
+      }
+      if (args.kind !== undefined) {
+        if (typeof args.kind !== 'string' || args.kind.trim() === '') {
+          return errorText('VALIDATION_ERROR', 'kind must be a non-empty string');
+        }
+        filters.kind = args.kind;
+      }
+      if (args.state !== undefined) {
+        if (
+          args.state !== 'connected' &&
+          args.state !== 'configured' &&
+          args.state !== 'all'
+        ) {
+          return errorText(
+            'VALIDATION_ERROR',
+            'state must be "connected", "configured", or "all"'
+          );
+        }
+        filters.state = args.state;
+      }
+      if (args.query !== undefined) {
+        if (typeof args.query !== 'string' || args.query.trim() === '') {
+          return errorText(
+            'VALIDATION_ERROR',
+            'query must be a non-empty string'
+          );
+        }
+        filters.query = args.query;
+      }
+
+      await refreshHealthForTargets();
+
+      const result = buildListTargetsResult({
+        hostApp,
+        updatedAt: Date.now(),
+        healthy: healthyBridges,
+        filters
+      });
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(result)
           }
         ]
       };
@@ -861,7 +1146,7 @@ export async function createHubRuntime(options: {
       businessCallsSinceSelect += 1;
       touchSelectionActivity();
 
-      const ordered = orderBridgesForTool(name, winner.bridges);
+      const ordered = orderBridgesForTool(name, winner.bridges, args);
       if (ordered.length === 0) {
         result = errorText('NOT_FOUND', `No healthy bridge for tool: ${name}`);
         return result;

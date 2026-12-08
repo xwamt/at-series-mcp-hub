@@ -152,6 +152,50 @@ describe('ensureAtSeriesMcpConfig (cursor)', () => {
     });
   });
 
+  it('upgrades legacy 5-builtin autoApprove entry to include at_list_targets', async () => {
+    const mcpPath = path.join(home, '.cursor', 'mcp.json');
+    await fs.mkdir(path.dirname(mcpPath), { recursive: true });
+    await fs.writeFile(
+      mcpPath,
+      JSON.stringify(
+        {
+          mcpServers: {
+            [MCP_SERVER_DISPLAY_NAME]: {
+              command: 'node',
+              args: [hubJs.replace(/\\/g, '/')],
+              env: buildInstallerAtSeriesEnv('cursor'),
+              autoApprove: [
+                'at_list_providers',
+                'at_search_tools',
+                'at_get_tool',
+                'at_select_tools',
+                'at_clear_tool_selection'
+              ]
+            }
+          }
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+
+    const result = await ensureAtSeriesMcpConfig({
+      target: 'cursor',
+      hostApp: 'cursor',
+      hubJsAbsolutePath: hubJs,
+      home
+    });
+    expect(result).toEqual({ updated: true });
+
+    const parsed = JSON.parse(await fs.readFile(mcpPath, 'utf8')) as {
+      mcpServers: Record<string, { autoApprove: string[] }>;
+    };
+    expect(parsed.mcpServers[MCP_SERVER_DISPLAY_NAME]!.autoApprove).toEqual(
+      expectedAutoApprove
+    );
+  });
+
   it('uninstall removes AT Series only', async () => {
     const mcpPath = path.join(home, '.cursor', 'mcp.json');
     await fs.mkdir(path.dirname(mcpPath), { recursive: true });

@@ -44,11 +44,17 @@ export const MCP_SERVER_DISPLAY_NAME = 'AT Series';
 
 export const HUB_BUILTIN_TOOL_NAMES = [
   'at_list_providers',
+  'at_list_targets',
   'at_search_tools',
   'at_get_tool',
   'at_select_tools',
   'at_clear_tool_selection'
 ] as const;
+
+export const MAX_BRIDGE_TARGETS = 50;
+export const TARGET_FIELD_MAX_CHARS = 128;
+export const TARGET_META_MAX_KEYS = 6;
+export const DEFAULT_TARGETS_REFRESH_TTL_MS = 1000;
 
 export const AT_SERIES_TOOL_DISCOVERY_ENV = 'AT_SERIES_TOOL_DISCOVERY';
 export const AT_SERIES_TOOL_DISCOVERY_THRESHOLD_ENV =
@@ -191,6 +197,25 @@ export interface BridgeErrorBody {
   };
 }
 
+export type TargetConnectionState = 'connected' | 'configured';
+
+export interface BridgeTargetSummary {
+  /** Stable target identifier within the plugin (e.g. terminalId, serverId, connectionId, instanceId). */
+  id: string;
+  /** Human-readable label (e.g. "PROD-mysql-从", "本地MySQL", "prod-grafana"). */
+  name: string;
+  /** Lowercase target kind (e.g. "ssh", "mysql", "postgresql", "redis", "grafana", "nacos", "jenkins"). */
+  kind: string;
+  /** "connected" for active live session/pool; "configured" for saved authorized target. */
+  state: TargetConnectionState;
+  /** Sanitized host, host:port, or origin URL (must not contain credentials or query/fragment). */
+  endpoint?: string;
+  /** True when this target is currently focused/active in the plugin window. */
+  active?: boolean;
+  /** Up to 6 non-sensitive primitive metadata fields. */
+  meta?: Record<string, string | number | boolean>;
+}
+
 export interface BridgeHealthResponse {
   ok: true;
   protocolVersion: number;
@@ -203,6 +228,32 @@ export interface BridgeHealthResponse {
   updatedAt: number;
   connectedTargets?: number;
   toolCount?: number;
+  /** Optional lightweight target summaries; omit if not reporting targets. */
+  targets?: BridgeTargetSummary[];
+}
+
+export interface ListTargetsArgs {
+  pluginId?: string;
+  kind?: string;
+  state?: 'connected' | 'configured' | 'all';
+  query?: string;
+}
+
+export interface ListedTarget extends BridgeTargetSummary {
+  pluginId: string;
+  pluginDisplayName: string;
+  bridgeId: string;
+}
+
+export interface ListTargetsResult {
+  hostApp: HostApp;
+  updatedAt: number;
+  targets: ListedTarget[];
+  truncated: boolean;
+  providersWithoutTargetReport: Array<{
+    pluginId: string;
+    pluginDisplayName: string;
+  }>;
 }
 
 export interface BridgeToolsResponse {
@@ -227,6 +278,10 @@ export interface ListProvidersResult {
   hostApp: HostApp;
   hubVersion: string;
   protocolVersion: number;
+  /** On-disk hub-version.json semver when strictly newer than the running hubVersion. */
+  diskHubVersion?: string;
+  /** True when the running Hub process is older than the on-disk bundle and should be restarted. */
+  hubRestartRequired?: boolean;
   providers: Array<{
     pluginId: string;
     pluginDisplayName: string;

@@ -8,6 +8,10 @@ export type HealthyBridge = {
   /** Live catalog from GET /tools (or registry fallback). */
   tools: ToolCatalogEntry[];
   connectedTargets: number;
+  /** Sanitized lightweight target summaries from GET /health (undefined if unreported). */
+  targets?: import('../protocol/index').BridgeTargetSummary[];
+  /** True if this bridge's /health.targets exceeded MAX_BRIDGE_TARGETS and was truncated. */
+  targetsTruncated?: boolean;
 };
 
 export type AggregatedCatalog = {
@@ -140,17 +144,77 @@ export function aggregateTools(
   return { tools, winners, conflicts };
 }
 
+function collectArgStrings(args?: Record<string, unknown>): Set<string> {
+  const result = new Set<string>();
+  if (!args) {
+    return result;
+  }
+  for (const val of Object.values(args)) {
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed.length > 0 && trimmed.length <= 128) {
+        result.add(trimmed);
+      }
+    }
+  }
+  return result;
+}
+
+function targetMatchRank(
+  bridge: HealthyBridge,
+  argStrings: ReadonlySet<string>
+): number {
+  if (argStrings.size === 0 || !bridge.targets || bridge.targets.length === 0) {
+    return 0;
+  }
+  let best = 0;
+  for (const target of bridge.targets) {
+    let matched = argStrings.has(target.id);
+    if (!matched && target.meta) {
+      for (const metaVal of Object.values(target.meta)) {
+        if (typeof metaVal === 'string' && argStrings.has(metaVal)) {
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (matched) {
+      const rank = target.state === 'connected' ? 2 : 1;
+      if (rank > best) {
+        best = rank;
+        if (best === 2) {
+          return 2;
+        }
+      }
+    }
+  }
+  return best;
+}
+
 /**
  * Rank healthy bridges that advertise `name` (same pluginId set),
- * preferred first — for failover (Task 9).
+ * preferred first — preferring Bridges whose `/health.targets` reports
+ * ownership of any target identifier in `args`, then `connectedTargets` desc,
+ * then `updatedAt` desc.
  */
 export function orderBridgesForTool(
   name: string,
-  bridges: HealthyBridge[]
+  bridges: HealthyBridge[],
+  args?: Record<string, unknown>
 ): HealthyBridge[] {
+  const argStrings = collectArgStrings(args);
   return bridges
     .filter((b) => b.tools.some((t) => t.name === name))
-    .sort(compareScoreDesc);
+    .sort((a, b) => {
+      if (argStrings.size > 0) {
+        const rankDiff =
+          targetMatchRank(b, argStrings) - targetMatchRank(a, argStrings);
+        if (rankDiff !== 0) {
+          return rankDiff;
+        }
+      }
+      return compareScoreDesc(a, b);
+    });
 }
 
 /**
